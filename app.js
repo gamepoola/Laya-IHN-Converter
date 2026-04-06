@@ -1,0 +1,425 @@
+const lrpFileEl = document.getElementById('lrpFile');
+const lrrFileEl = document.getElementById('lrrFile');
+const pkgFileEl = document.getElementById('pkgFile');
+const convertBtn = document.getElementById('convertBtn');
+const sampleBtn = document.getElementById('sampleBtn');
+const todayBtn = document.getElementById('todayBtn');
+const outputDateEl = document.getElementById('outputDate');
+const logBox = document.getElementById('logBox');
+const statusBadge = document.getElementById('statusBadge');
+
+const MULTISPACE_RE = /\s+/g;
+const DATE_RE = /\d{2}-\d{2}-\d{2}/;
+const ROOM_ABC_RE = /\b([ABC])\s*[-_ ]?\s*(\d{2,4})\b/i;
+const ROOM_1XXX_RE = /\b(1\d{3})\b/;
+const ROOM_LINE_LRP_RE = /^(?<room>[ABC]\d{3})\b/;
+const ROOM_LINE_LRR_RE = /^(?<room>1\d{3})\b/;
+const ROOM_LINE_FORECAST_RE = /^(?<room>[ABC]\d{3})\b/;
+const TITLE_SUFFIX_RE = /,\s*(MR|MRS|MS|MISS|KHUN|MSTR|MASTER|MISTER)\.?$/i;
+const COMPANY_START_RE = /^(?:T-|S-|C-)\s*/;
+const STATUS_STRONG_RO_RE = /\bOTADRO\b|\bDIRRO\b|\bBFRRO\b|\bLSTOFRO\b|\bDIS30DRO\b|\bOTARO\*?\b|(?:^|[^A-Z])RO(?:[^A-Z]|$)|\/RO\b|\bRO\//i;
+const STATUS_STRONG_RB_RE = /\bOTASRB\b|\bDIRRB\b|\bEXDIRRB\b|\bTWSRB\b|\bRELOCATEDRB\b|\bCOMP\s*RB\b|(?:^|[^A-Z])RB(?:[^A-Z]|$)|\/RB\b|\bRB\//i;
+const COMMENT_PREFIXES = ['RES. COMMENTS:', 'CASHIERING', 'GENERAL', 'RESERVATION', 'IN-HOUSE', 'IN HOUSE'];
+const HEADER_SKIP_PREFIXES = [
+  'WANDA VISTA RESORT PHUKET ISLAND LAYA',
+  'LAYA RESORT & RESIDENCES',
+  'GUESTS INH - BY ROOM',
+  'PACKAGE FORECAST - HALF BOARD / INCLUSIVE - DETAILED - DETAILED',
+  'ROOM NAME COMPANY ARR. DEP. ROOM ADL. CHL. PAY RATE',
+  'NO. TRAVEL AGENT DATE DATE TYPE MTH. CODE',
+  'VIP BLOCK CODE SOURCE EDT',
+  'ROOM ROOM RTC CONF. NAME ARRIVAL DEPARTURE RESV. ADL. CHL. RATE PACKAGE',
+  'NO. TYPE NO. DATE DATE STATUS CODE CODES',
+  'FILTER ROOM CLASS',
+  'MEMBERSHIP TYPE',
+  'INCLUDE NO-POST FLAG',
+  'COMMENT TYPE',
+  'INCLUDING INTERNAL NOTES',
+  'SORT ORDER ROOM NO',
+  'FILTER OUTPUT DETAILED',
+  'FROM DATE ',
+  'PKG. FORECAST GROUP'
+];
+const HEADER_SKIP_CONTAINS = [' PAGE ', ' GIBYROOM', ' PKGFORECAST'];
+const NOISE_EXACT = new Set(['01:55', '02:00', '02:14', 'ME', 'V3']);
+const EXCLUDED_NAME_CHUNKS = new Set(['RES. COMMENTS:', 'CASHIERING', 'GENERAL', 'RESERVATION', 'IN-HOUSE', 'IN HOUSE', 'FILTER', 'PAGE', 'GIBYROOM', 'PKGFORECAST', 'MANAGEMENT']);
+const PACKAGE_CODE_TOKEN_RE = /\b[A-Z0-9_]+(?:,[A-Z0-9_]+)*\b/g;
+const PACKAGE_CODE_EXCLUDE = new Set([
+  'KNDL','KNSP','TNSP','KNDP','TNDL','TNDP','KNEZ','KNEX','RTC','CKIN','GDEP','TA','N6PM','COMP','WHOLESALE',
+  'OTASRB','OTADRO','EXDIRRB','DIRRB','DIRRO','RELOCATEDRB','BFRRO','LSTOFRO','DIS30DRO','ROOM','TYPE','CONF','NO','NAME',
+  'ARRIVAL','DATE','DEPARTURE','RESV','STATUS','ADL','CHL','RATE','CODE','PACKAGE','CODES','PAGE'
+]);
+
+function normalizeSpace(text) {
+  return String(text || '').replace(MULTISPACE_RE, ' ').trim();
+}
+
+function setStatus(mode, text) {
+  statusBadge.className = `status-badge ${mode}`;
+  statusBadge.textContent = text;
+}
+
+function log(message) {
+  const time = new Date().toLocaleTimeString('th-TH', { hour12: false });
+  logBox.textContent += `[${time}] ${message}\n`;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+function clearLog() {
+  logBox.textContent = '';
+}
+
+function todayYmd() {
+  const d = new Date();
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+function ymdToCompact(ymd) {
+  return (ymd || todayYmd()).replaceAll('-', '');
+}
+
+outputDateEl.value = todayYmd();
+setStatus('idle', 'พร้อมใช้งาน');
+log('หน้าเว็บพร้อมใช้งาน');
+
+function canonicalRoomFromText(text, sourceType) {
+  const s = normalizeSpace(text).toUpperCase();
+  if (!s) return null;
+  if (['LRP', 'FORECAST', 'ANY'].includes(sourceType)) {
+    const m = s.match(ROOM_ABC_RE);
+    if (m) return `${m[1].toUpperCase()}${m[2].padStart(3, '0').slice(-3)}`;
+  }
+  if (['LRR', 'ANY'].includes(sourceType)) {
+    const m = s.match(ROOM_1XXX_RE);
+    if (m) return `D${m[1].slice(-3)}`;
+  }
+  return null;
+}
+
+function normalizeNameForMatch(name) {
+  return normalizeSpace(name).toUpperCase().replace(/[^A-Z0-9ก-๙]/g, '');
+}
+
+function cleanGuestName(text) {
+  let s = normalizeSpace(text);
+  if (!s) return '';
+  s = s.replace(/^\*+/, '').trim();
+  s = s.replace(/\b(?:Res\.? Comments?:|Cashiering|General|Reservation|In-house|In House)\b.*$/i, '').trim();
+  return normalizeSpace(s);
+}
+
+function isHeaderOrFooter(line) {
+  const s = normalizeSpace(line);
+  const su = s.toUpperCase();
+  if (!s) return true;
+  if (NOISE_EXACT.has(su)) return true;
+  if (/^\d{1,2}$/.test(su)) return true;
+  if (HEADER_SKIP_PREFIXES.some(prefix => su.startsWith(prefix))) return true;
+  if (HEADER_SKIP_CONTAINS.some(token => (` ${su} `).includes(token))) return true;
+  return false;
+}
+
+function blockStarterRegex(sourceType) {
+  if (sourceType === 'LRP') return ROOM_LINE_LRP_RE;
+  if (sourceType === 'LRR') return ROOM_LINE_LRR_RE;
+  return ROOM_LINE_FORECAST_RE;
+}
+
+function groupPdfBlocks(lines, sourceType) {
+  const starter = blockStarterRegex(sourceType);
+  const blocks = [];
+  let current = null;
+  for (const rawLine of lines) {
+    const line = normalizeSpace(rawLine);
+    if (isHeaderOrFooter(line)) continue;
+    if (starter.test(line)) {
+      if (current) blocks.push(current);
+      current = [line];
+    } else if (current) {
+      current.push(line);
+    }
+  }
+  if (current) blocks.push(current);
+  return blocks;
+}
+
+function statusFromText(text) {
+  const s = normalizeSpace(text).toUpperCase();
+  const ro = s.match(STATUS_STRONG_RO_RE);
+  const rb = s.match(STATUS_STRONG_RB_RE);
+  const hasRo = !!ro;
+  const hasRb = !!rb;
+  if (hasRo && !hasRb) return { status: 'RO', explicit: true };
+  if (hasRb && !hasRo) return { status: 'RB', explicit: true };
+  if (hasRo && hasRb) return { status: (ro.index <= rb.index ? 'RO' : 'RB'), explicit: true };
+  return { status: 'RB', explicit: false };
+}
+
+function findCutIndexForName(text) {
+  const candidates = [];
+  const mDate = text.match(DATE_RE);
+  if (mDate) candidates.push(mDate.index);
+  const mCompany = text.match(/\s(?:T-|S-|C-)\s*/);
+  if (mCompany) candidates.push(mCompany.index);
+  return candidates.length ? Math.min(...candidates) : text.length;
+}
+
+function looksLikeNameFragment(line) {
+  const s = normalizeSpace(line);
+  const su = s.toUpperCase();
+  if (!s || isHeaderOrFooter(s) || EXCLUDED_NAME_CHUNKS.has(su)) return false;
+  if (COMMENT_PREFIXES.some(prefix => su.startsWith(prefix))) return false;
+  if (COMPANY_START_RE.test(s)) return false;
+  if (s.startsWith('(') || DATE_RE.test(s)) return false;
+  if (su.includes('/RO') || su.includes('/RB') || su === 'RO' || su === 'RB') return false;
+  if (s.split(' ').length > 5) return false;
+  return /[A-Za-zก-๙]/.test(s) && (s.includes(',') || TITLE_SUFFIX_RE.test(s));
+}
+
+function extractNameFromGuestBlock(lines) {
+  let first = normalizeSpace(lines[0]).replace(/^(?:[ABC]\d{3}|1\d{3})\s+/, '');
+  const cut = findCutIndexForName(first);
+  let name = first.slice(0, cut).trim();
+  for (const extra of lines.slice(1, 4)) {
+    if (TITLE_SUFFIX_RE.test(name)) break;
+    if (looksLikeNameFragment(extra)) name = `${name} ${extra}`.trim();
+    else break;
+  }
+  return cleanGuestName(name);
+}
+
+async function extractPdfLines(file) {
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  const lines = [];
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
+    const page = await pdf.getPage(pageNum);
+    const content = await page.getTextContent();
+    const items = content.items
+      .map(item => ({ str: normalizeSpace(item.str), x: item.transform[4], y: item.transform[5] }))
+      .filter(item => item.str);
+
+    items.sort((a, b) => {
+      if (Math.abs(b.y - a.y) > 2.5) return b.y - a.y;
+      return a.x - b.x;
+    });
+
+    const grouped = [];
+    for (const item of items) {
+      const last = grouped[grouped.length - 1];
+      if (!last || Math.abs(last.y - item.y) > 2.5) {
+        grouped.push({ y: item.y, items: [item] });
+      } else {
+        last.items.push(item);
+      }
+    }
+
+    for (const row of grouped) {
+      row.items.sort((a, b) => a.x - b.x);
+      const line = normalizeSpace(row.items.map(i => i.str).join(' '));
+      if (line) lines.push(line);
+    }
+  }
+  return lines;
+}
+
+function parseGuestPdfLines(lines, sourceType) {
+  const blocks = groupPdfBlocks(lines, sourceType);
+  const records = [];
+
+  for (const block of blocks) {
+    const room = canonicalRoomFromText(block[0], sourceType);
+    if (!room) continue;
+    const statusInfo = statusFromText(block.join(' | '));
+    const guestName = extractNameFromGuestBlock(block);
+    records.push({
+      room,
+      guest_name: guestName,
+      status: statusInfo.status,
+      explicit_status: statusInfo.explicit,
+      source: sourceType,
+      block_text: block.join(' | ')
+    });
+  }
+
+  for (let i = 0; i < records.length;) {
+    const room = records[i].room;
+    let j = i + 1;
+    while (j < records.length && records[j].room === room) j += 1;
+    const run = records.slice(i, j);
+    const explicit = run.filter(r => r.explicit_status).map(r => r.status);
+    if (explicit.length) {
+      const roomStatus = explicit[0];
+      run.forEach(r => { r.status = roomStatus; });
+    }
+    i = j;
+  }
+
+  return sourceType === 'LRP' ? records.filter(r => /^[ABC]/.test(r.room)) : records;
+}
+
+function detectPackageCodes(text) {
+  const matches = normalizeSpace(text).toUpperCase().match(PACKAGE_CODE_TOKEN_RE) || [];
+  const picked = [];
+  for (const token of matches) {
+    if (PACKAGE_CODE_EXCLUDE.has(token)) continue;
+    const subTokens = token.split(',').filter(Boolean);
+    for (const sub of subTokens) {
+      if (PACKAGE_CODE_EXCLUDE.has(sub)) continue;
+      const good = sub.includes('_') || /^BNILL\d*$/.test(sub) || /^(BCOM|HB[A-Z0-9_]*|FB[A-Z0-9_]*|BB[A-Z0-9_]*|AI[A-Z0-9_]*|AIP[A-Z0-9_]*)$/.test(sub);
+      if (good && !picked.includes(sub)) picked.push(sub);
+    }
+  }
+  return picked.join(',');
+}
+
+function parsePackageForecastPdfLines(lines) {
+  const blocks = groupPdfBlocks(lines, 'FORECAST');
+  const records = [];
+  for (const block of blocks) {
+    const room = canonicalRoomFromText(block[0], 'FORECAST');
+    if (!room) continue;
+    const guestName = extractNameFromGuestBlock(block);
+    const packageCode = detectPackageCodes(block.join(' | '));
+    if (!packageCode) continue;
+    records.push({ room, guest_name: guestName, package_code: packageCode });
+  }
+  return records;
+}
+
+function buildPackageIndex(packageRows) {
+  const byRoom = new Map();
+  const byName = new Map();
+  for (const row of packageRows) {
+    const room = row.room || '';
+    const nameKey = normalizeNameForMatch(row.guest_name || '');
+    const codes = String(row.package_code || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (room) {
+      const arr = byRoom.get(room) || [];
+      for (const code of codes) if (!arr.includes(code)) arr.push(code);
+      byRoom.set(room, arr);
+    }
+    if (nameKey) {
+      const arr = byName.get(nameKey) || [];
+      for (const code of codes) if (!arr.includes(code)) arr.push(code);
+      byName.set(nameKey, arr);
+    }
+  }
+  return { byRoom, byName };
+}
+
+function mergeRecords(lrpRows, lrrRows, packageRows) {
+  const guestRows = [...lrpRows, ...lrrRows];
+  const { byRoom, byName } = buildPackageIndex(packageRows);
+  const seen = new Set();
+  const merged = [];
+
+  for (const row of guestRows) {
+    const room = row.room;
+    const name = cleanGuestName(row.guest_name || '');
+    const nameKey = normalizeNameForMatch(name);
+    const pkg = (byRoom.get(room) || byName.get(nameKey) || []).join(',');
+    const sig = `${room}__${name.toUpperCase()}__${row.status}__${pkg}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    merged.push({
+      'Room': room,
+      'Guest Name': name,
+      'RO/RB': row.status,
+      'Package Code': pkg
+    });
+  }
+
+  merged.sort((a, b) => {
+    const ab = a.Room[0].localeCompare(b.Room[0]);
+    if (ab !== 0) return ab;
+    const an = Number(a.Room.slice(1));
+    const bn = Number(b.Room.slice(1));
+    if (an !== bn) return an - bn;
+    return a['Guest Name'].localeCompare(b['Guest Name']);
+  });
+
+  return merged;
+}
+
+function downloadWorkbook(rows, fileName) {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  ws['!cols'] = [
+    { wch: 10 },
+    { wch: 34 },
+    { wch: 10 },
+    { wch: 20 }
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, 'IHN');
+  XLSX.writeFile(wb, fileName);
+}
+
+async function runConvert() {
+  const lrpFile = lrpFileEl.files[0];
+  const lrrFile = lrrFileEl.files[0];
+  const pkgFile = pkgFileEl.files[0];
+
+  if (!lrpFile || !lrrFile || !pkgFile) {
+    alert('กรุณาเลือกไฟล์ PDF ให้ครบทั้ง 3 ไฟล์ก่อน');
+    return;
+  }
+
+  clearLog();
+  setStatus('busy', 'กำลังประมวลผล');
+  convertBtn.disabled = true;
+
+  try {
+    log(`เริ่มอ่านไฟล์: ${lrpFile.name}`);
+    const lrpLines = await extractPdfLines(lrpFile);
+    log(`อ่านได้ ${lrpLines.length} บรรทัด`);
+
+    log(`เริ่มอ่านไฟล์: ${lrrFile.name}`);
+    const lrrLines = await extractPdfLines(lrrFile);
+    log(`อ่านได้ ${lrrLines.length} บรรทัด`);
+
+    log(`เริ่มอ่านไฟล์: ${pkgFile.name}`);
+    const pkgLines = await extractPdfLines(pkgFile);
+    log(`อ่านได้ ${pkgLines.length} บรรทัด`);
+
+    const lrpRows = parseGuestPdfLines(lrpLines, 'LRP');
+    const lrrRows = parseGuestPdfLines(lrrLines, 'LRR');
+    const pkgRows = parsePackageForecastPdfLines(pkgLines);
+
+    log(`LRP records: ${lrpRows.length}`);
+    log(`LRR records: ${lrrRows.length}`);
+    log(`Package records: ${pkgRows.length}`);
+
+    const merged = mergeRecords(lrpRows, lrrRows, pkgRows);
+    log(`รวมข้อมูลสำเร็จ: ${merged.length} รายการ`);
+
+    const fileName = `IHN_${ymdToCompact(outputDateEl.value)}.xlsx`;
+    downloadWorkbook(merged, fileName);
+    log(`สร้างไฟล์สำเร็จ: ${fileName}`);
+    setStatus('ok', 'แปลงไฟล์สำเร็จ');
+  } catch (error) {
+    console.error(error);
+    log(`ERROR: ${error.message || error}`);
+    setStatus('error', 'เกิดข้อผิดพลาด');
+    alert(`แปลงไฟล์ไม่สำเร็จ\n\n${error.message || error}`);
+  } finally {
+    convertBtn.disabled = false;
+  }
+}
+
+convertBtn.addEventListener('click', runConvert);
+
+todayBtn.addEventListener('click', () => {
+  outputDateEl.value = todayYmd();
+  log('ตั้งวันที่ไฟล์เป็นวันนี้');
+});
+
+sampleBtn.addEventListener('click', () => {
+  lrpFileEl.value = '';
+  lrrFileEl.value = '';
+  pkgFileEl.value = '';
+  outputDateEl.value = todayYmd();
+  clearLog();
+  setStatus('idle', 'พร้อมใช้งาน');
+  log('ล้างค่าหน้าเว็บเรียบร้อย');
+});
