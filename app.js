@@ -11,9 +11,9 @@ const statusBadge = document.getElementById('statusBadge');
 const MULTISPACE_RE = /\s+/g;
 const DATE_RE = /\d{2}-\d{2}-\d{2}/;
 const ROOM_ABC_RE = /\b([ABC])\s*[-_ ]?\s*(\d{2,4})\b/i;
-const ROOM_1XXX_RE = /\b(1\d{3})\b/;
+const ROOM_5XXX_RE = /\b(5\d{3})\b/;
 const ROOM_LINE_LRP_RE = /^(?<room>[ABC]\d{3})\b/;
-const ROOM_LINE_LRR_RE = /^(?<room>1\d{3})\b/;
+const ROOM_LINE_LRR_RE = /^(?<room>5\d{3})\b/;
 const ROOM_LINE_FORECAST_RE = /^(?<room>[ABC]\d{3})\b/;
 const TITLE_SUFFIX_RE = /,\s*(MR|MRS|MS|MISS|KHUN|MSTR|MASTER|MISTER)\.?$/i;
 const COMPANY_START_RE = /^(?:T-|S-|C-)\s*/;
@@ -82,6 +82,20 @@ outputDateEl.value = todayYmd();
 setStatus('idle', 'พร้อมใช้งาน');
 log('หน้าเว็บพร้อมใช้งาน');
 
+function canonicalLrrRoom(rawRoom) {
+  const roomNo = String(rawRoom || '').trim();
+  if (!/^5\d{3}$/.test(roomNo)) return null;
+
+  // New file 6 / LRR mapping from May 2026 onward:
+  // 5001-5012 are Residence LD rooms => LD01-LD12
+  // all other 5xxx rooms become Dxxx, e.g. 5101 => D101, 5525 => D525
+  const n = Number(roomNo);
+  if (n >= 5001 && n <= 5012) {
+    return `LD${String(n - 5000).padStart(2, '0')}`;
+  }
+  return `D${roomNo.slice(1)}`;
+}
+
 function canonicalRoomFromText(text, sourceType) {
   const s = normalizeSpace(text).toUpperCase();
   if (!s) return null;
@@ -90,8 +104,8 @@ function canonicalRoomFromText(text, sourceType) {
     if (m) return `${m[1].toUpperCase()}${m[2].padStart(3, '0').slice(-3)}`;
   }
   if (['LRR', 'ANY'].includes(sourceType)) {
-    const m = s.match(ROOM_1XXX_RE);
-    if (m) return `D${m[1].slice(-3)}`;
+    const m = s.match(ROOM_5XXX_RE);
+    if (m) return canonicalLrrRoom(m[1]);
   }
   return null;
 }
@@ -177,7 +191,7 @@ function looksLikeNameFragment(line) {
 }
 
 function extractNameFromGuestBlock(lines) {
-  let first = normalizeSpace(lines[0]).replace(/^(?:[ABC]\d{3}|1\d{3})\s+/, '');
+  let first = normalizeSpace(lines[0]).replace(/^(?:[ABC]\d{3}|5\d{3})\s+/, '');
   const cut = findCutIndexForName(first);
   let name = first.slice(0, cut).trim();
   for (const extra of lines.slice(1, 4)) {
@@ -308,6 +322,14 @@ function buildPackageIndex(packageRows) {
   return { byRoom, byName };
 }
 
+function roomSortInfo(room) {
+  const s = String(room || '').toUpperCase();
+  const order = { A: 1, B: 2, C: 3, LD: 4, D: 5 };
+  if (s.startsWith('LD')) return { group: order.LD, no: Number(s.slice(2)) || 0 };
+  const prefix = s[0] || 'Z';
+  return { group: order[prefix] || 99, no: Number(s.slice(1)) || 0 };
+}
+
 function mergeRecords(lrpRows, lrrRows, packageRows) {
   const guestRows = [...lrpRows, ...lrrRows];
   const { byRoom, byName } = buildPackageIndex(packageRows);
@@ -331,11 +353,10 @@ function mergeRecords(lrpRows, lrrRows, packageRows) {
   }
 
   merged.sort((a, b) => {
-    const ab = a.Room[0].localeCompare(b.Room[0]);
-    if (ab !== 0) return ab;
-    const an = Number(a.Room.slice(1));
-    const bn = Number(b.Room.slice(1));
-    if (an !== bn) return an - bn;
+    const ar = roomSortInfo(a.Room);
+    const br = roomSortInfo(b.Room);
+    if (ar.group !== br.group) return ar.group - br.group;
+    if (ar.no !== br.no) return ar.no - br.no;
     return a['Guest Name'].localeCompare(b['Guest Name']);
   });
 
