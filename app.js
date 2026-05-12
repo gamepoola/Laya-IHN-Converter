@@ -14,6 +14,7 @@ const ROOM_ABC_RE = /\b([ABC])\s*[-_ ]?\s*(\d{2,4})\b/i;
 const ROOM_5XXX_RE = /\b(5\d{3})\b/;
 const ROOM_LINE_LRP_RE = /^(?<room>[ABC]\d{3})\b/;
 const ROOM_LINE_LRR_RE = /^(?<room>5\d{3})\b/;
+const ROOM_LINE_ANY_RE = /^(?<room>(?:[ABC]\d{3}|5\d{3}))\b/i;
 const ROOM_LINE_FORECAST_RE = /^(?<room>[ABC]\d{3})\b/;
 const TITLE_SUFFIX_RE = /,\s*(MR|MRS|MS|MISS|KHUN|MSTR|MASTER|MISTER)\.?$/i;
 const COMPANY_START_RE = /^(?:T-|S-|C-)\s*/;
@@ -136,6 +137,7 @@ function isHeaderOrFooter(line) {
 function blockStarterRegex(sourceType) {
   if (sourceType === 'LRP') return ROOM_LINE_LRP_RE;
   if (sourceType === 'LRR') return ROOM_LINE_LRR_RE;
+  if (sourceType === 'ANY') return ROOM_LINE_ANY_RE;
   return ROOM_LINE_FORECAST_RE;
 }
 
@@ -330,6 +332,30 @@ function roomSortInfo(room) {
   return { group: order[prefix] || 99, no: Number(s.slice(1)) || 0 };
 }
 
+
+function splitGuestRowsByBuilding(rows) {
+  const lrpRows = [];
+  const lrrRows = [];
+  for (const row of rows) {
+    const room = String(row.room || '').toUpperCase();
+    if (/^[ABC]/.test(room)) lrpRows.push({ ...row, source: row.source || 'LRP' });
+    else if (/^(?:LD|D)/.test(room)) lrrRows.push({ ...row, source: row.source || 'LRR' });
+  }
+  return { lrpRows, lrrRows };
+}
+
+function summarizeRooms(rows) {
+  const rooms = [...new Set(rows.map(r => r.room).filter(Boolean))].sort((a, b) => {
+    const ar = roomSortInfo(a);
+    const br = roomSortInfo(b);
+    if (ar.group !== br.group) return ar.group - br.group;
+    return ar.no - br.no;
+  });
+  if (!rooms.length) return '-';
+  const firstRooms = rooms.slice(0, 12).join(', ');
+  return rooms.length > 12 ? `${firstRooms}, ...` : firstRooms;
+}
+
 function mergeRecords(lrpRows, lrrRows, packageRows) {
   const guestRows = [...lrpRows, ...lrrRows];
   const { byRoom, byName } = buildPackageIndex(packageRows);
@@ -403,13 +429,23 @@ async function runConvert() {
     const pkgLines = await extractPdfLines(pkgFile);
     log(`อ่านได้ ${pkgLines.length} บรรทัด`);
 
-    const lrpRows = parseGuestPdfLines(lrpLines, 'LRP');
-    const lrrRows = parseGuestPdfLines(lrrLines, 'LRR');
+    // Read both Guests INH files in auto mode so the converter still works if files are selected in the wrong slot
+    // or if the LRR file 6 changes its leading room number format again.
+    const guestRowsFile1 = parseGuestPdfLines(lrpLines, 'ANY');
+    const guestRowsFile2 = parseGuestPdfLines(lrrLines, 'ANY');
+    const allGuestRows = [...guestRowsFile1, ...guestRowsFile2];
+    const { lrpRows, lrrRows } = splitGuestRowsByBuilding(allGuestRows);
     const pkgRows = parsePackageForecastPdfLines(pkgLines);
 
-    log(`LRP records: ${lrpRows.length}`);
-    log(`LRR records: ${lrrRows.length}`);
+    log(`Guests file 1 records: ${guestRowsFile1.length} | rooms: ${summarizeRooms(guestRowsFile1)}`);
+    log(`Guests file 2 records: ${guestRowsFile2.length} | rooms: ${summarizeRooms(guestRowsFile2)}`);
+    log(`LRP A/B/C records: ${lrpRows.length}`);
+    log(`LRR D/LD records: ${lrrRows.length} | rooms: ${summarizeRooms(lrrRows)}`);
     log(`Package records: ${pkgRows.length}`);
+
+    if (!lrrRows.length) {
+      log('WARNING: ไม่พบห้อง D/LD จากไฟล์ Guests INH ตรวจสอบว่าใช้ไฟล์ 6 LRR รูปแบบล่าสุด หรือกด Ctrl+F5 เพื่อล้าง cache หลังอัปเดตไฟล์');
+    }
 
     const merged = mergeRecords(lrpRows, lrrRows, pkgRows);
     log(`รวมข้อมูลสำเร็จ: ${merged.length} รายการ`);
