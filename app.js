@@ -18,8 +18,12 @@ const ROOM_LINE_ANY_RE = /^(?<room>(?:[ABC]\d{3}|5\d{3}))\b/i;
 const ROOM_LINE_FORECAST_RE = /^(?<room>[ABC]\d{3})\b/;
 const TITLE_SUFFIX_RE = /,\s*(MR|MRS|MS|MISS|KHUN|MSTR|MASTER|MISTER)\.?$/i;
 const COMPANY_START_RE = /^(?:T-|S-|C-)\s*/;
-const STATUS_STRONG_RO_RE = /\bOTADRO\b|\bDIRRO\b|\bBFRRO\b|\bLSTOFRO\b|\bDIS30DRO\b|\bOTARO\*?\b|(?:^|[^A-Z])RO(?:[^A-Z]|$)|\/RO\b|\bRO\//i;
-const STATUS_STRONG_RB_RE = /\bOTASRB\b|\bDIRRB\b|\bEXDIRRB\b|\bTWSRB\b|\bRELOCATEDRB\b|\bCOMP\s*RB\b|(?:^|[^A-Z])RB(?:[^A-Z]|$)|\/RB\b|\bRB\//i;
+// RO/RB detection must be strict.
+// Old versions scanned free text with broad regex, so unrelated words / comments in the same PDF block
+// could accidentally affect the result. This version tokenizes the rate/status codes first.
+const RATE_CODE_RO_TOKENS = new Set(['RO', 'OTARO', 'OTARO*', 'OTADRO', 'DIRRO', 'BFRRO', 'LSTOFRO', 'DIS30DRO']);
+const RATE_CODE_RB_TOKENS = new Set(['RB', 'OTASRB', 'DIRRB', 'EXDIRRB', 'TWSRB', 'RELOCATEDRB']);
+const STATUS_TOKEN_RE = /[A-Z0-9][A-Z0-9_\/*-]*\*?/gi;
 const COMMENT_PREFIXES = ['RES. COMMENTS:', 'CASHIERING', 'GENERAL', 'RESERVATION', 'IN-HOUSE', 'IN HOUSE'];
 const HEADER_SKIP_PREFIXES = [
   'WANDA VISTA RESORT PHUKET ISLAND LAYA',
@@ -159,16 +163,56 @@ function groupPdfBlocks(lines, sourceType) {
   return blocks;
 }
 
-function statusFromText(text) {
+function cleanStatusToken(token) {
+  return String(token || '')
+    .toUpperCase()
+    .replace(/^[^A-Z0-9]+/, '')
+    .replace(/[^A-Z0-9*]+$/, '')
+    .trim();
+}
+
+function splitStatusToken(token) {
+  return cleanStatusToken(token)
+    .split(/[\/,]+/)
+    .map(cleanStatusToken)
+    .filter(Boolean);
+}
+
+function classifyStatusToken(token) {
+  const t = cleanStatusToken(token);
+  if (!t) return '';
+  if (RATE_CODE_RO_TOKENS.has(t)) return 'RO';
+  if (RATE_CODE_RB_TOKENS.has(t)) return 'RB';
+
+  // Accept real-looking rate codes that end with RO/RB, but not normal short words.
+  // This keeps OTARO / DIRRO / DIS30DRO / custom hotel rate codes working,
+  // while avoiding false positives from words that merely contain RO/RB such as GROUP.
+  if (t.length >= 5 && /RO\*?$/.test(t)) return 'RO';
+  if (t.length >= 5 && /RB$/.test(t)) return 'RB';
+  return '';
+}
+
+function extractStatusCandidates(text) {
   const s = normalizeSpace(text).toUpperCase();
-  const ro = s.match(STATUS_STRONG_RO_RE);
-  const rb = s.match(STATUS_STRONG_RB_RE);
-  const hasRo = !!ro;
-  const hasRb = !!rb;
-  if (hasRo && !hasRb) return { status: 'RO', explicit: true };
-  if (hasRb && !hasRo) return { status: 'RB', explicit: true };
-  if (hasRo && hasRb) return { status: (ro.index <= rb.index ? 'RO' : 'RB'), explicit: true };
-  return { status: 'RB', explicit: false };
+  const candidates = [];
+  const matches = s.matchAll(STATUS_TOKEN_RE);
+  for (const match of matches) {
+    const raw = match[0];
+    for (const token of splitStatusToken(raw)) {
+      const status = classifyStatusToken(token);
+      if (status) candidates.push({ status, token, index: match.index ?? 0 });
+    }
+  }
+  return candidates;
+}
+
+function statusFromText(text) {
+  const candidates = extractStatusCandidates(text);
+  if (!candidates.length) return { status: 'RB', explicit: false, token: '' };
+
+  candidates.sort((a, b) => a.index - b.index);
+  const first = candidates[0];
+  return { status: first.status, explicit: true, token: first.token };
 }
 
 function findCutIndexForName(text) {
@@ -253,6 +297,7 @@ function parseGuestPdfLines(lines, sourceType) {
       guest_name: guestName,
       status: statusInfo.status,
       explicit_status: statusInfo.explicit,
+      status_token: statusInfo.token || '',
       source: sourceType,
       block_text: block.join(' | ')
     });
@@ -266,7 +311,11 @@ function parseGuestPdfLines(lines, sourceType) {
     const explicit = run.filter(r => r.explicit_status).map(r => r.status);
     if (explicit.length) {
       const roomStatus = explicit[0];
-      run.forEach(r => { r.status = roomStatus; });
+      const firstToken = run.find(r => r.explicit_status && r.status === roomStatus)?.status_token || '';
+      run.forEach(r => {
+        r.status = roomStatus;
+        if (!r.status_token) r.status_token = firstToken;
+      });
     }
     i = j;
   }
